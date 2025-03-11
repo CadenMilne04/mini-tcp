@@ -330,8 +330,6 @@ udp_pkt_rx(struct packet * pkt)
         return __udp_pkt_rx_ipv4(pkt);
     }
 
-
-
     return -1;
 }
 

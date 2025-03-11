@@ -1,4 +1,4 @@
-/* 
+/*
  * Copyright (c) 2020, Jack Lange <jacklange@cs.pitt.edu>
  * All rights reserved.
  *
@@ -26,198 +26,299 @@
 #include "tcp_connection.h"
 #include "packet.h"
 #include "socket.h"
+#include "udp_endpoint.h"
 
 
 extern int petnet_errno;
 
 struct tcp_state {
-    struct tcp_con_map * con_map;
+	struct tcp_con_map * con_map;
 };
-
 
 
 static inline struct tcp_raw_hdr *
 __get_tcp_hdr(struct packet * pkt)
 {
-    struct tcp_raw_hdr * tcp_hdr = pkt->layer_2_hdr + pkt->layer_2_hdr_len + pkt->layer_3_hdr_len;
+	struct tcp_raw_hdr * tcp_hdr = pkt->layer_2_hdr + pkt->layer_2_hdr_len + pkt->layer_3_hdr_len;
 
-    pkt->layer_4_type    = TCP_PKT;
-    pkt->layer_4_hdr     = tcp_hdr;
-    pkt->layer_4_hdr_len = tcp_hdr->header_len * 4;
+	pkt->layer_4_type	 = TCP_PKT;
+	pkt->layer_4_hdr	 = tcp_hdr;
+	pkt->layer_4_hdr_len = tcp_hdr->header_len * 4;
 
-    return tcp_hdr;
+	return tcp_hdr;
 }
 
 
 static inline struct tcp_raw_hdr *
-__make_tcp_hdr(struct packet * pkt, 
-               uint32_t        option_len)
+__make_tcp_hdr(struct packet * pkt,
+			   uint32_t		   option_len)
 {
-    pkt->layer_4_type    = TCP_PKT;
-    pkt->layer_4_hdr     = pet_malloc(sizeof(struct tcp_raw_hdr) + option_len);
-    pkt->layer_4_hdr_len = sizeof(struct tcp_raw_hdr) + option_len;
+	pkt->layer_4_type	 = TCP_PKT;
+	pkt->layer_4_hdr	 = pet_malloc(sizeof(struct tcp_raw_hdr) + option_len);
+	pkt->layer_4_hdr_len = sizeof(struct tcp_raw_hdr) + option_len;
 
-    return (struct tcp_raw_hdr *)(pkt->layer_4_hdr);
+	return (struct tcp_raw_hdr *)(pkt->layer_4_hdr);
 }
 
 static inline void *
 __get_payload(struct packet * pkt)
 {
-    if (pkt->layer_3_type == IPV4_PKT) {
-        struct ipv4_raw_hdr * ipv4_hdr = pkt->layer_3_hdr;
+	if (pkt->layer_3_type == IPV4_PKT) {
+		struct ipv4_raw_hdr * ipv4_hdr = pkt->layer_3_hdr;
 
-        pkt->payload     = pkt->layer_4_hdr + pkt->layer_4_hdr_len;
-        pkt->payload_len = ntohs(ipv4_hdr->total_len) - (pkt->layer_3_hdr_len + pkt->layer_4_hdr_len);
+		pkt->payload	 = pkt->layer_4_hdr + pkt->layer_4_hdr_len;
+		pkt->payload_len = ntohs(ipv4_hdr->total_len) - (pkt->layer_3_hdr_len + pkt->layer_4_hdr_len);
 
-        return pkt->payload;
+		return pkt->payload;
+	} else {
+		log_error("Unhandled layer 3 packet format\n");
+		return NULL;
+	}
+}
+
+static uint16_t 
+__calculate_chksum(struct ipv4_addr    * local_addr,
+                   struct ipv4_addr    * remote_addr,
+                   struct packet       * pkt)
+{
+    struct ipv4_pseudo_hdr hdr;
+    uint16_t checksum = 0;
+
+    memset(&hdr, 0, sizeof(struct ipv4_pseudo_hdr));
+
+    ipv4_addr_to_octets(local_addr,                     hdr.src_ip);
+    ipv4_addr_to_octets(remote_addr,                    hdr.dst_ip);
+
+    hdr.proto  = IPV4_PROTO_UDP;
+    hdr.length = htons(pkt->layer_4_hdr_len + pkt->payload_len);
+
+    checksum = calculate_checksum_begin(&hdr, sizeof(struct ipv4_pseudo_hdr) / 2);
+    checksum = calculate_checksum_continue(checksum, pkt->layer_4_hdr, pkt->layer_4_hdr_len / 2);
+    checksum = calculate_checksum_continue(checksum, pkt->payload,     pkt->payload_len     / 2);
+
+
+    /* 
+     * If there is an odd number of data bytes we have to include a 0-byte after the the last byte 
+     */
+    if ((pkt->payload_len % 2) != 0) {
+        uint16_t tmp = *(uint8_t *)(pkt->payload + pkt->payload_len - 1);
+
+        checksum = calculate_checksum_finalize(checksum, &tmp, 1);
     } else {
-        log_error("Unhandled layer 3 packet format\n");
-        return NULL;
+        checksum = calculate_checksum_finalize(checksum, NULL, 0);
     }
 
+    return checksum;
 }
 
 pet_json_obj_t
 tcp_hdr_to_json(struct tcp_raw_hdr * hdr)
 {
-    pet_json_obj_t hdr_json = PET_JSON_INVALID_OBJ;
+	pet_json_obj_t hdr_json = PET_JSON_INVALID_OBJ;
 
-    hdr_json = pet_json_new_obj("TCP Header");
+	hdr_json = pet_json_new_obj("TCP Header");
 
-    if (hdr_json == PET_JSON_INVALID_OBJ) {
-        log_error("Could not create TCP Header JSON\n");
-        goto err;
-    }
+	if (hdr_json == PET_JSON_INVALID_OBJ) {
+		log_error("Could not create TCP Header JSON\n");
+		goto err;
+	}
 
-    pet_json_add_u16 (hdr_json, "src port",    ntohs(hdr->src_port));
-    pet_json_add_u16 (hdr_json, "dst port",    ntohs(hdr->dst_port));
-    pet_json_add_u32 (hdr_json, "seq num",     ntohl(hdr->seq_num));
-    pet_json_add_u32 (hdr_json, "ack num",     ntohl(hdr->ack_num));
-    pet_json_add_u8  (hdr_json, "header len",  hdr->header_len * 4);
-    pet_json_add_bool(hdr_json, "URG flag",    hdr->flags.URG);
-    pet_json_add_bool(hdr_json, "ACK flag",    hdr->flags.ACK);
-    pet_json_add_bool(hdr_json, "PSH flag",    hdr->flags.PSH);
-    pet_json_add_bool(hdr_json, "RST flag",    hdr->flags.RST);
-    pet_json_add_bool(hdr_json, "SYN flag",    hdr->flags.SYN);
-    pet_json_add_bool(hdr_json, "FIN flag",    hdr->flags.FIN);
-    pet_json_add_u16 (hdr_json, "recv win",    ntohs(hdr->recv_win));
-    pet_json_add_u16 (hdr_json, "checksum",    ntohs(hdr->checksum));
-    pet_json_add_u16 (hdr_json, "urgent ptr",  ntohs(hdr->urgent_ptr));
+	pet_json_add_u16(hdr_json, "src port", ntohs(hdr->src_port));
+	pet_json_add_u16(hdr_json, "dst port", ntohs(hdr->dst_port));
+	pet_json_add_u32(hdr_json, "seq num", ntohl(hdr->seq_num));
+	pet_json_add_u32(hdr_json, "ack num", ntohl(hdr->ack_num));
+	pet_json_add_u8(hdr_json, "header len", hdr->header_len * 4);
+	pet_json_add_bool(hdr_json, "URG flag", hdr->flags.URG);
+	pet_json_add_bool(hdr_json, "ACK flag", hdr->flags.ACK);
+	pet_json_add_bool(hdr_json, "PSH flag", hdr->flags.PSH);
+	pet_json_add_bool(hdr_json, "RST flag", hdr->flags.RST);
+	pet_json_add_bool(hdr_json, "SYN flag", hdr->flags.SYN);
+	pet_json_add_bool(hdr_json, "FIN flag", hdr->flags.FIN);
+	pet_json_add_u16(hdr_json, "recv win", ntohs(hdr->recv_win));
+	pet_json_add_u16(hdr_json, "checksum", ntohs(hdr->checksum));
+	pet_json_add_u16(hdr_json, "urgent ptr", ntohs(hdr->urgent_ptr));
 
 
-    return hdr_json;
+	return hdr_json;
 
 err:
-    if (hdr_json != PET_JSON_INVALID_OBJ) pet_json_free(hdr_json);
+	if (hdr_json != PET_JSON_INVALID_OBJ)
+		pet_json_free(hdr_json);
 
-    return PET_JSON_INVALID_OBJ;
+	return PET_JSON_INVALID_OBJ;
 }
 
 
-void
-print_tcp_header(struct tcp_raw_hdr * tcp_hdr)
+void print_tcp_header(struct tcp_raw_hdr * tcp_hdr)
 {
-    pet_json_obj_t hdr_json = PET_JSON_INVALID_OBJ;
+	pet_json_obj_t hdr_json = PET_JSON_INVALID_OBJ;
 
-    char * json_str = NULL;
+	char * json_str = NULL;
 
-    hdr_json = tcp_hdr_to_json(tcp_hdr);
+	hdr_json = tcp_hdr_to_json(tcp_hdr);
 
-    if (hdr_json == PET_JSON_INVALID_OBJ) {
-        log_error("Could not serialize TCP Header to JSON\n");
-        return;
+	if (hdr_json == PET_JSON_INVALID_OBJ) {
+		log_error("Could not serialize TCP Header to JSON\n");
+		return;
+	}
+
+	json_str = pet_json_serialize(hdr_json);
+
+	pet_printf("\"TCP Header\": %s\n", json_str);
+
+	pet_free(json_str);
+	pet_json_free(hdr_json);
+
+	return;
+}
+
+
+int tcp_listen(struct socket *	  sock,
+			   struct ipv4_addr * local_addr,
+			   uint16_t			  local_port)
+{
+	struct tcp_state * tcp_state = petnet_state->tcp_state;
+
+	(void)tcp_state;	// delete me
+
+	return -1;
+}
+
+/* send a SYNACK, detect a valid ACK, add connection to active connections */
+int tcp_connect_ipv4(struct socket *	sock,
+					 struct ipv4_addr * local_addr,
+					 uint16_t			local_port,
+					 struct ipv4_addr * remote_addr,
+					 uint16_t			remote_port)
+{
+	/* struct tcp_state * tcp_state = petnet_state->tcp_state; */
+
+    pet_printf("Now we created a socket and need to send a SYNACK\n");
+    /* tcp_send(sock); */
+
+    /* create a synack packet and send it */
+    {
+        /* struct tcp_state    * tcp_state = petnet_state->tcp_state; */
+        struct packet       * pkt       = NULL;
+        struct tcp_raw_hdr  * tcp_hdr   = NULL;
+
+        int len;
+        len = 0;
+
+        pkt     = create_empty_packet();
+        tcp_hdr = __make_tcp_hdr(pkt, 0);
+
+        tcp_hdr->src_port  = htons(local_port);
+        tcp_hdr->dst_port  = htons(remote_port);
+        tcp_hdr->seq_num    = 0;
+        tcp_hdr->ack_num    = 0;
+        tcp_hdr->rsvd       = 0;
+        tcp_hdr->header_len = htons(sizeof(struct tcp_raw_hdr) + len);
+        tcp_hdr->flags.SYN = 1;
+        tcp_hdr->flags.ACK = 1;
+        tcp_hdr->checksum  = 0;
+
+        pkt->payload_len = len;
+        pkt->payload     = pet_malloc(len);
+
+        void * buf = NULL;
+        memcpy(pkt->payload, buf, pkt->payload_len);
+
+        tcp_hdr->checksum = __calculate_chksum(local_addr, remote_addr, pkt);
+
+        /* sends the packet */
+        print_tcp_header(tcp_hdr);
+        pet_printf("About to send packet\n");
+        ipv4_pkt_tx(pkt, remote_addr);
+        pet_printf("After sending packet\n");
+
+        return 0;
     }
 
-    json_str = pet_json_serialize(hdr_json);
-
-    pet_printf("\"TCP Header\": %s\n", json_str);
-
-    pet_free(json_str);
-    pet_json_free(hdr_json);
-
-    return;
-
+	return -1;
 }
 
 
-
-
-
-int 
-tcp_listen(struct socket    * sock, 
-           struct ipv4_addr * local_addr,
-           uint16_t           local_port)
+int tcp_send(struct socket * sock)
 {
-    struct tcp_state      * tcp_state = petnet_state->tcp_state;
+	struct tcp_state * tcp_state = petnet_state->tcp_state;
 
-    (void)tcp_state; // delete me
+	(void)tcp_state;	// delete me
 
-    return -1;
+	return -1;
 }
-
-int 
-tcp_connect_ipv4(struct socket    * sock, 
-                 struct ipv4_addr * local_addr, 
-                 uint16_t           local_port,
-                 struct ipv4_addr * remote_addr,
-                 uint16_t           remote_port)
-{
-    struct tcp_state      * tcp_state = petnet_state->tcp_state;
-
-    (void)tcp_state; // delete me
-
-    return -1;
-}
-
-
-int
-tcp_send(struct socket * sock)
-{
-    struct tcp_state      * tcp_state = petnet_state->tcp_state;
-
-    (void)tcp_state; // delete me
-
-    return -1;
-}
-
 
 
 /* Petnet assumes SO_LINGER semantics, so if we'ere here there is no pending write data */
-int
-tcp_close(struct socket * sock)
+int tcp_close(struct socket * sock)
 {
-    struct tcp_state      * tcp_state = petnet_state->tcp_state;
-  
-    (void)tcp_state; // delete me
+	struct tcp_state * tcp_state = petnet_state->tcp_state;
 
-    return 0;
+	(void)tcp_state;	// delete me
+
+	return 0;
 }
 
-
-
-
-
-
-int 
-tcp_pkt_rx(struct packet * pkt)
+static int
+__tcp_pkt_rx_ipv4(struct packet * pkt)
 {
-    if (pkt->layer_3_type == IPV4_PKT) {
-   
-        // Handle IPV4 Packet
 
+    /* prints the header */
+	/*     { */
+	/*     struct ipv4_raw_hdr * ipv4_hdr  = (struct ipv4_raw_hdr *)pkt->layer_3_hdr; */
+	/*     struct tcp_raw_hdr  * tcp_hdr   = NULL; */
+	/*  */
+	/* tcp_hdr = __get_tcp_hdr(pkt); */
+	/*     print_tcp_header(tcp_hdr); */
+	/*     } */
+
+    /* struct tcp_state      * tcp_state  = petnet_state->tcp_state; */
+    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
+    struct tcp_raw_hdr    * tcp_hdr    = NULL;
+
+    struct ipv4_addr * src_ip = NULL;
+    struct ipv4_addr * dst_ip = NULL;
+
+    tcp_hdr  = __get_tcp_hdr(pkt);
+
+    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
+    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
+
+    print_tcp_header(tcp_hdr);
+
+    if (tcp_hdr->flags.SYN) {
+        pet_printf("We got a SYN time to send a SYNACK\n");
+        /* create a socket */
+        int sock_fd;
+        sock_fd = pet_socket_create(PET_SOCK_FAMILY_IPV4,
+                                    PET_SOCK_TYPE_TCP);
+        struct socket *sock;
+        sock = pet_get_socket_from_fd(sock_fd);
+
+        /* create a tcp connection on socket */
+        tcp_connect_ipv4(sock, dst_ip, ntohs(tcp_hdr->dst_port), src_ip, ntohs(tcp_hdr->src_port));
     }
 
-    return -1;
+    return 0;
 }
 
-int 
-tcp_init(struct petnet * petnet_state)
+
+int tcp_pkt_rx(struct packet * pkt)
 {
-    struct tcp_state * state = pet_malloc(sizeof(struct tcp_state));
+	if (pkt->layer_3_type == IPV4_PKT) {
+        __tcp_pkt_rx_ipv4(pkt);
+	}
 
-    state->con_map  = create_tcp_con_map();
+	return -1;
+}
 
-    petnet_state->tcp_state = state;
-    
-    return 0;
+int tcp_init(struct petnet * petnet_state)
+{
+	struct tcp_state * state = pet_malloc(sizeof(struct tcp_state));
+
+	state->con_map = create_tcp_con_map();
+
+	petnet_state->tcp_state = state;
+
+	return 0;
 }
