@@ -258,8 +258,8 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
             new_tcp_hdr->src_port  = htons(local_port);
             new_tcp_hdr->dst_port  = htons(remote_port);
             /* TODO: make these the correct value for the ack */
-            new_tcp_hdr->seq_num    = htons(0);
-            new_tcp_hdr->ack_num    = htons(0);
+            new_tcp_hdr->seq_num    = htons(0); // ISN(s) i think 0 is fine
+            new_tcp_hdr->ack_num    = htons(tcp_hdr->seq_num + 1); // ISN(c) + 1
 
             new_tcp_hdr->rsvd       = htons(0);
             new_tcp_hdr->header_len = (sizeof(struct tcp_raw_hdr) + len) / 4;
