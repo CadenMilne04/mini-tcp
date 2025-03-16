@@ -89,7 +89,7 @@ __calculate_chksum(struct ipv4_addr    * local_addr,
     ipv4_addr_to_octets(local_addr,                     hdr.src_ip);
     ipv4_addr_to_octets(remote_addr,                    hdr.dst_ip);
 
-    hdr.proto  = IPV4_PROTO_UDP;
+    hdr.proto  = IPV4_PROTO_TCP;
     hdr.length = htons(pkt->layer_4_hdr_len + pkt->payload_len);
 
     checksum = calculate_checksum_begin(&hdr, sizeof(struct ipv4_pseudo_hdr) / 2);
