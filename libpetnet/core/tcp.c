@@ -268,6 +268,7 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
             new_tcp_hdr->flags.SYN = 1;
             new_tcp_hdr->flags.ACK = 1;
             new_tcp_hdr->checksum  = 0;
+            new_tcp_hdr->recv_win  = htons(1024);
 
             new_pkt->payload_len = len;
             new_pkt->payload     = pet_malloc(len);
