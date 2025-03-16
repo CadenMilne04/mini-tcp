@@ -184,7 +184,8 @@ int tcp_listen(struct socket *	  sock,
 	return -1;
 }
 
-/* send a SYNACK, detect a valid ACK, add connection to active connections */
+
+/* send a SYN, detect a valid SYNACK, then send an ACK for the established connection */
 int tcp_connect_ipv4(struct socket *	sock,
 					 struct ipv4_addr * local_addr,
 					 uint16_t			local_port,
@@ -192,9 +193,43 @@ int tcp_connect_ipv4(struct socket *	sock,
 					 uint16_t			remote_port)
 {
 	/* struct tcp_state * tcp_state = petnet_state->tcp_state; */
+    pet_printf("Hello?\n");
 
+    /* create a syn packet */
+    struct packet       * new_pkt       = NULL;
+    struct tcp_raw_hdr  * new_tcp_hdr   = NULL;
+    void                * buf           = NULL;
+    size_t              len             = 0;
 
-	return -1;
+    new_pkt     = create_empty_packet();
+    new_tcp_hdr = __make_tcp_hdr(new_pkt, 0);
+
+    new_tcp_hdr->dst_port  = htons(remote_port);
+    new_tcp_hdr->src_port  = htons(local_port);
+
+    /* TODO: Make the seq num random */
+    new_tcp_hdr->seq_num   = htons(1000); // ISN(s) i think 0 is fine
+    
+    new_tcp_hdr->flags.SYN = 1;
+
+    new_tcp_hdr->recv_win  = htons(1024);
+    new_tcp_hdr->header_len = (sizeof(struct tcp_raw_hdr) + len) / 4;
+
+    new_pkt->payload_len = len;
+    new_pkt->payload     = pet_malloc(len);
+
+    memcpy(new_pkt->payload, buf, new_pkt->payload_len);
+
+    new_tcp_hdr->checksum  = 0;
+    new_tcp_hdr->checksum = __calculate_chksum(local_addr, remote_addr, new_pkt);
+
+    pet_printf("SYN packet from Server:\n");
+    print_tcp_header(new_tcp_hdr);
+
+    /* sends the packet */
+    ipv4_pkt_tx(new_pkt, remote_addr);
+
+	return 1;
 }
 
 
@@ -278,11 +313,15 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
     dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
 
 
-    if (tcp_hdr->flags.SYN) {
+    if (tcp_hdr->flags.SYN && tcp_hdr->flags.ACK){
+        pet_printf("We recieved a synack boys!");
+    }
+    else if (tcp_hdr->flags.SYN) {
         pet_printf("SYN Packet from Client:\n");
         print_tcp_header(tcp_hdr);
 
         __tcp_send_synack(tcp_hdr, src_ip, dst_ip);
+        /* synack has been sent, detect the ack from the client to establish the connection */   
     }
 
     return 0;
