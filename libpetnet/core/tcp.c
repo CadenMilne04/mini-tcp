@@ -193,47 +193,6 @@ int tcp_connect_ipv4(struct socket *	sock,
 {
 	/* struct tcp_state * tcp_state = petnet_state->tcp_state; */
 
-    pet_printf("Now we created a socket and need to send a SYNACK\n");
-    /* tcp_send(sock); */
-
-    /* create a synack packet and send it */
-    {
-        /* struct tcp_state    * tcp_state = petnet_state->tcp_state; */
-        struct packet       * pkt       = NULL;
-        struct tcp_raw_hdr  * tcp_hdr   = NULL;
-
-        int len;
-        len = 0;
-
-        pkt     = create_empty_packet();
-        tcp_hdr = __make_tcp_hdr(pkt, 0);
-
-        tcp_hdr->src_port  = htons(local_port);
-        tcp_hdr->dst_port  = htons(remote_port);
-        tcp_hdr->seq_num    = 0;
-        tcp_hdr->ack_num    = 0;
-        tcp_hdr->rsvd       = 0;
-        tcp_hdr->header_len = htons(sizeof(struct tcp_raw_hdr) + len);
-        tcp_hdr->flags.SYN = 1;
-        tcp_hdr->flags.ACK = 1;
-        tcp_hdr->checksum  = 0;
-
-        pkt->payload_len = len;
-        pkt->payload     = pet_malloc(len);
-
-        void * buf = NULL;
-        memcpy(pkt->payload, buf, pkt->payload_len);
-
-        tcp_hdr->checksum = __calculate_chksum(local_addr, remote_addr, pkt);
-
-        /* sends the packet */
-        print_tcp_header(tcp_hdr);
-        pet_printf("About to send packet\n");
-        ipv4_pkt_tx(pkt, remote_addr);
-        pet_printf("After sending packet\n");
-
-        return 0;
-    }
 
 	return -1;
 }
@@ -262,16 +221,6 @@ int tcp_close(struct socket * sock)
 static int
 __tcp_pkt_rx_ipv4(struct packet * pkt)
 {
-
-    /* prints the header */
-	/*     { */
-	/*     struct ipv4_raw_hdr * ipv4_hdr  = (struct ipv4_raw_hdr *)pkt->layer_3_hdr; */
-	/*     struct tcp_raw_hdr  * tcp_hdr   = NULL; */
-	/*  */
-	/* tcp_hdr = __get_tcp_hdr(pkt); */
-	/*     print_tcp_header(tcp_hdr); */
-	/*     } */
-
     /* struct tcp_state      * tcp_state  = petnet_state->tcp_state; */
     struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
     struct tcp_raw_hdr    * tcp_hdr    = NULL;
@@ -284,19 +233,57 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
     src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
     dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
 
-    print_tcp_header(tcp_hdr);
 
     if (tcp_hdr->flags.SYN) {
-        pet_printf("We got a SYN time to send a SYNACK\n");
-        /* create a socket */
-        int sock_fd;
-        sock_fd = pet_socket_create(PET_SOCK_FAMILY_IPV4,
-                                    PET_SOCK_TYPE_TCP);
-        struct socket *sock;
-        sock = pet_get_socket_from_fd(sock_fd);
+        pet_printf("SYN Packet from Client:\n");
+        print_tcp_header(tcp_hdr);
 
-        /* create a tcp connection on socket */
-        tcp_connect_ipv4(sock, dst_ip, ntohs(tcp_hdr->dst_port), src_ip, ntohs(tcp_hdr->src_port));
+        /* create a synack packet and send it */
+        {
+            pet_printf("Creating a SYNACK packet\n");
+            struct packet       * new_pkt       = NULL;
+            struct tcp_raw_hdr  * new_tcp_hdr   = NULL;
+            uint16_t			local_port;
+            uint16_t			remote_port;
+
+            local_port = ntohs(tcp_hdr->dst_port);
+            remote_port = ntohs(tcp_hdr->src_port);
+
+            size_t len;
+            len = 0;
+
+            new_pkt     = create_empty_packet();
+            new_tcp_hdr = __make_tcp_hdr(new_pkt, 0);
+
+            new_tcp_hdr->src_port  = htons(local_port);
+            new_tcp_hdr->dst_port  = htons(remote_port);
+            /* TODO: make these the correct value for the ack */
+            new_tcp_hdr->seq_num    = htons(0);
+            new_tcp_hdr->ack_num    = htons(0);
+
+            new_tcp_hdr->rsvd       = htons(0);
+            new_tcp_hdr->header_len = (sizeof(struct tcp_raw_hdr) + len) / 4;
+            new_tcp_hdr->flags.SYN = 1;
+            new_tcp_hdr->flags.ACK = 1;
+            new_tcp_hdr->checksum  = 0;
+
+            new_pkt->payload_len = len;
+            new_pkt->payload     = pet_malloc(len);
+
+            void * buf = NULL;
+            memcpy(new_pkt->payload, buf, new_pkt->payload_len);
+
+            new_tcp_hdr->checksum = __calculate_chksum(dst_ip, src_ip, new_pkt);
+
+            /* sends the packet */
+            pet_printf("SYNACK packet from Server:\n");
+            print_tcp_header(new_tcp_hdr);
+            pet_printf("Before sending SYNACK\n");
+            ipv4_pkt_tx(new_pkt, src_ip);
+            pet_printf("After sending SYNACK\n");
+
+            return 0;
+        }
     }
 
     return 0;
