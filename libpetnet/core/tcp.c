@@ -60,6 +60,7 @@ __make_tcp_hdr(struct packet * pkt,
 	return (struct tcp_raw_hdr *)(pkt->layer_4_hdr);
 }
 
+
 static inline void *
 __get_payload(struct packet * pkt)
 {
@@ -75,6 +76,7 @@ __get_payload(struct packet * pkt)
 		return NULL;
 	}
 }
+
 
 static uint16_t 
 __calculate_chksum(struct ipv4_addr    * local_addr,
@@ -192,6 +194,12 @@ int tcp_connect_ipv4(struct socket *	sock,
 					 struct ipv4_addr * remote_addr,
 					 uint16_t			remote_port)
 {
+    return 0;
+    /* send the syn */
+    /* create a new tcp_connection */
+    /* set the tcp_connection state */
+    /* add to the con map */
+
 	/* struct tcp_state * tcp_state = petnet_state->tcp_state; */
     pet_printf("Hello?\n");
 
@@ -253,6 +261,48 @@ int tcp_close(struct socket * sock)
 	return 0;
 }
 
+
+int __tcp_send_ack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct ipv4_addr* dst_ip)
+{
+    pet_printf("Creating an ACK packet\n");
+    struct packet       * new_pkt       = NULL;
+    struct tcp_raw_hdr  * new_tcp_hdr   = NULL;
+    void                * buf           = NULL;
+    size_t              len             = 0;
+
+    new_pkt     = create_empty_packet();
+    new_tcp_hdr = __make_tcp_hdr(new_pkt, 0);
+
+    new_tcp_hdr->src_port  = tcp_hdr->dst_port;
+    new_tcp_hdr->dst_port  = tcp_hdr->src_port;
+
+    /* TODO: Make the seq num random */
+    new_tcp_hdr->seq_num   = htonl(ntohl(tcp_hdr->ack_num) + 1); // ISN(s) i think 0 is fine
+    new_tcp_hdr->ack_num   = htonl(ntohl(tcp_hdr->seq_num) + 1); // ISN(s) + 1
+    
+    new_tcp_hdr->flags.ACK = 1;
+    new_tcp_hdr->rsvd       = htons(0);
+    new_tcp_hdr->recv_win  = htons(1024);
+    new_tcp_hdr->header_len = (sizeof(struct tcp_raw_hdr) + len) / 4;
+
+    new_pkt->payload_len = len;
+    new_pkt->payload     = pet_malloc(len);
+
+    memcpy(new_pkt->payload, buf, new_pkt->payload_len);
+
+    new_tcp_hdr->checksum  = 0;
+    new_tcp_hdr->checksum = __calculate_chksum(dst_ip, src_ip, new_pkt);
+
+    pet_printf("ACK packet from Server:\n");
+    print_tcp_header(new_tcp_hdr);
+
+    /* sends the packet */
+    ipv4_pkt_tx(new_pkt, src_ip);
+
+    return 0;
+}
+
+
 /* create a synack packet and send it */
 int __tcp_send_synack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct ipv4_addr* dst_ip)
 {
@@ -298,6 +348,44 @@ int __tcp_send_synack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, str
 
 
 static int
+__tcp_recv_data_from_pkt(struct packet * pkt){
+    /* printing out the data included in the packet */
+    void * payload   = NULL;
+
+    payload  = __get_payload(pkt);
+    uint32_t payload_len = pkt->payload_len;
+
+    pet_printf("Payload len: %d\n", payload_len);
+    pet_printf("Payload: %s\n", payload);
+
+    /* Make a temp sock */
+
+    int sockfd = pet_socket_create(PET_SOCK_FAMILY_IPV4, PET_SOCK_TYPE_TCP);
+    if (sockfd == -1) {
+        pet_printf("Failed to create socket\n");
+    }
+    struct socket * sock; 
+    sock = pet_get_socket_from_fd(sockfd);
+
+    int ret;
+    ret = pet_socket_received_data(sock, payload, (size_t)payload_len);
+
+    if (ret != 0){
+        pet_printf("Failed to receive the data");
+    }
+
+    char buf[2048];
+    pet_socket_recv(sockfd, buf, payload_len);
+
+    pet_printf("Buf Contents: %s\n", buf);
+    
+    pet_socket_close(sockfd);
+
+    return 0;
+}
+
+
+static int
 __tcp_pkt_rx_ipv4(struct packet * pkt)
 {
     /* struct tcp_state      * tcp_state  = petnet_state->tcp_state; */
@@ -314,7 +402,9 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
 
 
     if (tcp_hdr->flags.SYN && tcp_hdr->flags.ACK){
-        pet_printf("We recieved a synack boys!");
+        pet_printf("SYNACK Packet from Client:\n");
+        print_tcp_header(tcp_hdr);
+        __tcp_send_ack(tcp_hdr, src_ip, dst_ip);
     }
     else if (tcp_hdr->flags.SYN) {
         pet_printf("SYN Packet from Client:\n");
@@ -322,6 +412,12 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
 
         __tcp_send_synack(tcp_hdr, src_ip, dst_ip);
         /* synack has been sent, detect the ack from the client to establish the connection */   
+    }
+    else if (tcp_hdr->flags.PSH) {
+        pet_printf("PUSH Packet from Client:\n");
+        print_tcp_header(tcp_hdr);
+
+        __tcp_recv_data_from_pkt(pkt);
     }
 
     return 0;

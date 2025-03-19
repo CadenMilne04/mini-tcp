@@ -59,9 +59,6 @@ struct tcp_connection {
 
     struct socket * sock;
 
-
-
-
     /* **********************
      * Students fill in below 
      * **********************/
@@ -69,8 +66,6 @@ struct tcp_connection {
 
 
     tcp_con_state_t con_state;
-
-
 };
 
 
