@@ -194,14 +194,8 @@ int tcp_connect_ipv4(struct socket *	sock,
 					 struct ipv4_addr * remote_addr,
 					 uint16_t			remote_port)
 {
-    return 0;
-    /* send the syn */
-    /* create a new tcp_connection */
-    /* set the tcp_connection state */
-    /* add to the con map */
-
 	/* struct tcp_state * tcp_state = petnet_state->tcp_state; */
-    pet_printf("Hello?\n");
+    pet_printf("Inside tcp_connect_ipv4\n");
 
     /* create a syn packet */
     struct packet       * new_pkt       = NULL;
@@ -237,6 +231,9 @@ int tcp_connect_ipv4(struct socket *	sock,
     /* sends the packet */
     ipv4_pkt_tx(new_pkt, remote_addr);
 
+    /* pet_socket_closed(sock); */
+    pet_socket_connected(sock);
+
 	return 1;
 }
 
@@ -244,6 +241,7 @@ int tcp_connect_ipv4(struct socket *	sock,
 int tcp_send(struct socket * sock)
 {
 	struct tcp_state * tcp_state = petnet_state->tcp_state;
+    pet_printf("We are needing to send");
 
 	(void)tcp_state;	// delete me
 
@@ -277,7 +275,7 @@ int __tcp_send_ack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct
     new_tcp_hdr->dst_port  = tcp_hdr->src_port;
 
     /* TODO: Make the seq num random */
-    new_tcp_hdr->seq_num   = htonl(ntohl(tcp_hdr->ack_num) + 1); // ISN(s) i think 0 is fine
+    new_tcp_hdr->seq_num   = htonl(ntohl(tcp_hdr->ack_num)); // ISN(c) + 1
     new_tcp_hdr->ack_num   = htonl(ntohl(tcp_hdr->seq_num) + 1); // ISN(s) + 1
     
     new_tcp_hdr->flags.ACK = 1;
@@ -293,13 +291,13 @@ int __tcp_send_ack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct
     new_tcp_hdr->checksum  = 0;
     new_tcp_hdr->checksum = __calculate_chksum(dst_ip, src_ip, new_pkt);
 
-    pet_printf("ACK packet from Server:\n");
+    pet_printf("Outgoing ACK packet:\n");
     print_tcp_header(new_tcp_hdr);
 
     /* sends the packet */
     ipv4_pkt_tx(new_pkt, src_ip);
 
-    return 0;
+    return 1;
 }
 
 
@@ -374,12 +372,12 @@ __tcp_recv_data_from_pkt(struct packet * pkt){
         pet_printf("Failed to receive the data");
     }
 
-    char buf[2048];
-    pet_socket_recv(sockfd, buf, payload_len);
-
-    pet_printf("Buf Contents: %s\n", buf);
-    
-    pet_socket_close(sockfd);
+    /* char buf[2048]; */
+    /* pet_socket_recv(sockfd, buf, payload_len); */
+    /*  */
+    /* pet_printf("Buf Contents: %s\n", buf); */
+    /*  */
+    /* pet_socket_close(sockfd); */
 
     return 0;
 }
@@ -402,7 +400,7 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
 
 
     if (tcp_hdr->flags.SYN && tcp_hdr->flags.ACK){
-        pet_printf("SYNACK Packet from Client:\n");
+        pet_printf("Incoming SYNACK Packet:\n");
         print_tcp_header(tcp_hdr);
         __tcp_send_ack(tcp_hdr, src_ip, dst_ip);
     }
