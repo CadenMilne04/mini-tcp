@@ -279,6 +279,75 @@ int tcp_connect_ipv4(struct socket *	sock,
 }
 
 
+/* we want to read the data off the socket, then send a data packet with it */
+int __send_data_pkt(struct tcp_connection *con)
+{
+    uint32_t capacity = 0;
+    capacity = pet_socket_send_capacity(con->sock);
+    if (capacity == 0){
+        log_error("No data on the socket to send\n");
+        goto err;
+    }
+
+    /* uint32_t data_capacity = petnet_state->device_mtu - (sizeof(struct eth_raw_hdr) + ipv4_expected_hdr_len() + sizeof(struct tcp_raw_hdr)); */
+
+    void *buf = pet_malloc(capacity * sizeof(void*) + 1);
+    if (buf == NULL) {
+        log_error("Failed to allocate a buffer for sending a packet\n");
+        goto err;
+    }
+
+    int ret;
+    ret = pet_socket_sending_data(con->sock, buf, capacity);
+    if (ret == -1) {
+        log_error("Failed to read the data off the socket\n");
+        goto err;
+    }
+
+
+    /* create and send a new packet with the data read from the socket */
+    pet_printf("Creating a data packet\n");
+    struct packet       * new_pkt       = NULL;
+    struct tcp_raw_hdr  * new_tcp_hdr   = NULL;
+
+    new_pkt     = create_empty_packet();
+    new_tcp_hdr = __make_tcp_hdr(new_pkt, 0);
+
+    new_tcp_hdr->src_port  = htons(con->ipv4_tuple.local_port);
+    new_tcp_hdr->dst_port  = htons(con->ipv4_tuple.remote_port);
+
+    new_tcp_hdr->flags.ACK   = 1;
+    new_tcp_hdr->flags.PSH   = 1;
+    new_tcp_hdr->seq_num   = htonl(con->seq_num); //prev seq_num
+    new_tcp_hdr->ack_num   = htonl(con->ack_num); //stays the same
+
+    
+    new_tcp_hdr->rsvd       = htons(0);
+    new_tcp_hdr->recv_win   = htons(1024);
+    new_tcp_hdr->header_len = (sizeof(struct tcp_raw_hdr)) / 4;
+
+    new_pkt->payload_len = capacity;
+    new_pkt->payload     = pet_malloc(capacity);
+
+    memcpy(new_pkt->payload, buf, new_pkt->payload_len);
+
+    new_tcp_hdr->checksum  = 0;
+    new_tcp_hdr->checksum = __calculate_chksum(con->ipv4_tuple.local_ip, con->ipv4_tuple.remote_ip, new_pkt);
+
+    pet_printf("Outgoing ACK packet:\n");
+    print_tcp_header(new_tcp_hdr);
+
+    /* sends the packet */
+    ipv4_pkt_tx(new_pkt, con->ipv4_tuple.remote_ip);
+
+    return 0;
+
+    err:
+        if (con) put_and_unlock_tcp_con(con);
+        return -1;
+}
+
+
 int tcp_send(struct socket * sock)
 {
     struct tcp_state      * tcp_state = petnet_state->tcp_state;
@@ -289,7 +358,7 @@ int tcp_send(struct socket * sock)
         goto err;
     }
 
-    /* __send_data_pkt(con); */
+    __send_data_pkt(con);
     put_and_unlock_tcp_con(con);
     return 0;
 
@@ -310,7 +379,9 @@ int tcp_close(struct socket * sock)
 }
 
 
-int __tcp_send_ack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct ipv4_addr* dst_ip)
+int __tcp_send_ack(struct ipv4_addr* src_ip, struct ipv4_addr* dst_ip,
+                   uint16_t src_port, uint16_t dst_port, 
+                   uint32_t seq_num, uint32_t ack_num)
 {
     pet_printf("Creating an ACK packet\n");
     struct packet       * new_pkt       = NULL;
@@ -321,12 +392,13 @@ int __tcp_send_ack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct
     new_pkt     = create_empty_packet();
     new_tcp_hdr = __make_tcp_hdr(new_pkt, 0);
 
-    new_tcp_hdr->src_port  = tcp_hdr->dst_port;
-    new_tcp_hdr->dst_port  = tcp_hdr->src_port;
+    new_tcp_hdr->src_port  = src_port;
+    new_tcp_hdr->dst_port  = dst_port;
 
     /* TODO: Make the seq num random */
-    new_tcp_hdr->seq_num   = htonl(ntohl(tcp_hdr->ack_num)); // ISN(c) + 1
-    new_tcp_hdr->ack_num   = htonl(ntohl(tcp_hdr->seq_num) + 1); // ISN(s) + 1
+    new_tcp_hdr->seq_num   = seq_num;
+    new_tcp_hdr->ack_num   = ack_num; 
+
     
     new_tcp_hdr->flags.ACK = 1;
     new_tcp_hdr->rsvd       = htons(0);
@@ -339,13 +411,13 @@ int __tcp_send_ack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct
     memcpy(new_pkt->payload, buf, new_pkt->payload_len);
 
     new_tcp_hdr->checksum  = 0;
-    new_tcp_hdr->checksum = __calculate_chksum(dst_ip, src_ip, new_pkt);
+    new_tcp_hdr->checksum = __calculate_chksum(src_ip, dst_ip, new_pkt);
 
     pet_printf("Outgoing ACK packet:\n");
     print_tcp_header(new_tcp_hdr);
 
     /* sends the packet */
-    ipv4_pkt_tx(new_pkt, src_ip);
+    ipv4_pkt_tx(new_pkt, dst_ip);
 
     return 1;
 }
@@ -378,9 +450,15 @@ int __handle_incoming_synack(struct packet* pkt)
 
     /* recieve the synack packet and send an ack */
 
-    __tcp_send_ack(tcp_hdr, src_ip, dst_ip);
+    /* TODO: use correct ack and seq nums. */
+    /* fields reversed since we are using data from the incoming packet */
+    __tcp_send_ack(dst_ip, src_ip,
+                   tcp_hdr->dst_port, tcp_hdr->src_port,
+                   htonl(ntohl(tcp_hdr->ack_num)), htonl(ntohl(tcp_hdr->seq_num) + 1));
 
     /* mark the tcp connection as established */
+    con->seq_num = ntohl(tcp_hdr->ack_num);
+    con->ack_num = ntohl(tcp_hdr->seq_num) + 1;
     con->con_state = ESTABLISHED;
 
     /* mark the socket for the tcp connection as connected */
@@ -444,11 +522,24 @@ static int
 /* pass data to socket, send an ack */
 __handle_incoming_psh(struct packet * pkt)
 {
+    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
+    struct tcp_raw_hdr    * tcp_hdr    = NULL;
+    struct ipv4_addr * src_ip = NULL;
+    struct ipv4_addr * dst_ip = NULL;
+
+    tcp_hdr  = __get_tcp_hdr(pkt);
+
+    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
+    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
+
     /* Get the connection and make sure it has been established pls */
     struct tcp_state      * tcp_state = petnet_state->tcp_state;
-    struct tcp_connection * con       = get_and_lock_tcp_con_from_sock(tcp_state->con_map, sock);
+    struct tcp_connection * con       = get_and_lock_tcp_con_from_ipv4(tcp_state->con_map,
+                                                                       dst_ip, src_ip,
+                                                                       ntohs(tcp_hdr->dst_port),
+                                                                       ntohs(tcp_hdr->src_port));
 
-    if (con->con_state != ESTABLISHED) {
+    if (!con || con->con_state != ESTABLISHED) {
         log_error("TCP connection is not established\n");
         goto err;
     }
@@ -457,6 +548,8 @@ __handle_incoming_psh(struct packet * pkt)
     payload  = __get_payload(pkt);
     uint32_t payload_len = pkt->payload_len;
 
+    pet_printf("Payload Len: %d\n", payload_len);
+    pet_printf("Payload: %s\n", payload);
 
     int ret;
     ret = pet_socket_received_data(con->sock, payload, (size_t)payload_len);
@@ -465,7 +558,13 @@ __handle_incoming_psh(struct packet * pkt)
         pet_printf("Failed to pass the data from a PSH packet to the socket layer\n");
     }
 
-    __tcp_send_ack(__get_tcp_hdr(pkt), struct ipv4_addr *src_ip, struct ipv4_addr *dst_ip);
+    /* __tcp_send_ack(dst_ip, src_ip, */
+    /*                tcp_hdr->dst_port, tcp_hdr->src_port, */
+    /*                htonl(ntohl(tcp_hdr->ack_num)), htonl(ntohl(tcp_hdr->seq_num) + payload_len)); */
+    /*  */
+    /*  */
+    con->seq_num = ntohl(tcp_hdr->ack_num);
+    con->ack_num = ntohl(tcp_hdr->seq_num) + payload_len;
 
     put_and_unlock_tcp_con(con);
     return 0;
@@ -503,7 +602,7 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
         __tcp_send_synack(tcp_hdr, src_ip, dst_ip);
     }
     else if (tcp_hdr->flags.PSH) {
-        pet_printf("PUSH Packet from Client:\n");
+        pet_printf("PSH Packet from Client:\n");
         print_tcp_header(tcp_hdr);
 
         __handle_incoming_psh(pkt);

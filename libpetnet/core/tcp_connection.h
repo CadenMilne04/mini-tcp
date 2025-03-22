@@ -62,6 +62,8 @@ struct tcp_connection {
     /* **********************
      * Students fill in below 
      * **********************/
+    uint32_t seq_num;
+    uint32_t ack_num;
 
 
 
