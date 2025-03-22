@@ -289,8 +289,6 @@ int __send_data_pkt(struct tcp_connection *con)
         goto err;
     }
 
-    /* uint32_t data_capacity = petnet_state->device_mtu - (sizeof(struct eth_raw_hdr) + ipv4_expected_hdr_len() + sizeof(struct tcp_raw_hdr)); */
-
     void *buf = pet_malloc(capacity * sizeof(void*) + 1);
     if (buf == NULL) {
         log_error("Failed to allocate a buffer for sending a packet\n");
@@ -303,7 +301,6 @@ int __send_data_pkt(struct tcp_connection *con)
         log_error("Failed to read the data off the socket\n");
         goto err;
     }
-
 
     /* create and send a new packet with the data read from the socket */
     pet_printf("Creating a data packet\n");
@@ -334,7 +331,7 @@ int __send_data_pkt(struct tcp_connection *con)
     new_tcp_hdr->checksum  = 0;
     new_tcp_hdr->checksum = __calculate_chksum(con->ipv4_tuple.local_ip, con->ipv4_tuple.remote_ip, new_pkt);
 
-    pet_printf("Outgoing ACK packet:\n");
+    pet_printf("Outgoing DATA packet:\n");
     print_tcp_header(new_tcp_hdr);
 
     /* sends the packet */
@@ -368,15 +365,104 @@ int tcp_send(struct socket * sock)
 }
 
 
+int __tcp_send_fin(struct tcp_connection *con)
+{
+    pet_printf("Creating a FIN packet\n");
+    struct packet       * new_pkt       = NULL;
+    struct tcp_raw_hdr  * new_tcp_hdr   = NULL;
+    void                * buf           = NULL;
+
+    new_pkt     = create_empty_packet();
+    new_tcp_hdr = __make_tcp_hdr(new_pkt, 0);
+
+    new_tcp_hdr->src_port  = htons(con->ipv4_tuple.local_port);
+    new_tcp_hdr->dst_port  = htons(con->ipv4_tuple.remote_port);
+
+    new_tcp_hdr->flags.ACK   = 1;
+    new_tcp_hdr->flags.FIN   = 1;
+    new_tcp_hdr->seq_num   = htonl(con->seq_num); //prev seq_num
+    new_tcp_hdr->ack_num   = htonl(con->ack_num); //stays the same
+
+    
+    new_tcp_hdr->rsvd       = htons(0);
+    new_tcp_hdr->recv_win   = htons(1024);
+    new_tcp_hdr->header_len = (sizeof(struct tcp_raw_hdr)) / 4;
+
+    new_pkt->payload_len = 0;
+    new_pkt->payload     = pet_malloc(0);
+
+    memcpy(new_pkt->payload, buf, new_pkt->payload_len);
+
+    new_tcp_hdr->checksum  = 0;
+    new_tcp_hdr->checksum = __calculate_chksum(con->ipv4_tuple.local_ip, con->ipv4_tuple.remote_ip, new_pkt);
+
+    pet_printf("Outgoing FIN packet:\n");
+    print_tcp_header(new_tcp_hdr);
+
+    /* sends the packet */
+    ipv4_pkt_tx(new_pkt, con->ipv4_tuple.remote_ip);
+
+    /* con->seq_num = ntohl(tcp_hdr->ack_num); */
+    /* con->ack_num = ntohl(tcp_hdr->seq_num); */
+
+    return 0;
+}
+
+
 /* Petnet assumes SO_LINGER semantics, so if we'ere here there is no pending write data */
 int tcp_close(struct socket * sock)
 {
-	struct tcp_state * tcp_state = petnet_state->tcp_state;
+    pet_printf("The application layer just asked us to close a connection\n");
 
-	(void)tcp_state;	// delete me
+    struct tcp_state      * tcp_state = petnet_state->tcp_state;
+    struct tcp_connection * con       = get_and_lock_tcp_con_from_sock(tcp_state->con_map, sock);
+
+    switch (con->con_state) {
+        case ESTABLISHED:
+        case SYN_RCVD:
+            pet_printf("App asked to close an established or syn_rcvd con\n");
+            break;
+        case CLOSE_WAIT:
+            pet_printf("App asked to close a close_wait con\n");
+            /* send fin, transition to last ack */
+            con->con_state = LAST_ACK;
+            __tcp_send_fin(con);
+
+
+            put_and_unlock_tcp_con(con);
+
+            /* wait for the last ack to arrive then remove the tcp_con */
+            while(1){
+                con = get_and_lock_tcp_con_from_sock(tcp_state->con_map, sock);
+                if (con->con_state == CLOSED){
+                    break;
+                }
+                put_and_unlock_tcp_con(con);
+            }
+
+            /* con state is closed now, remove it */
+            pet_printf("Removing con from con map\n");
+            remove_tcp_con(tcp_state->con_map, con);
+
+            return 0;
+        case SYN_SENT:
+            pet_printf("App asked to close a syn_sent con\n");
+            break;
+        default:
+            goto err;
+    }
+
+    put_and_unlock_tcp_con(con);
+    return 0;
+
+    err:
+        if (con) put_and_unlock_tcp_con(con);
+        return -1;
 
 	return 0;
 }
+
+
 
 
 int __tcp_send_ack(struct ipv4_addr* src_ip, struct ipv4_addr* dst_ip,
@@ -516,10 +602,106 @@ int __tcp_send_synack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, str
 }
 
 
-
 static int
+__handle_incoming_ack(struct packet * pkt)
+{
+    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
+    struct tcp_raw_hdr    * tcp_hdr    = NULL;
+    struct ipv4_addr * src_ip = NULL;
+    struct ipv4_addr * dst_ip = NULL;
+
+    tcp_hdr  = __get_tcp_hdr(pkt);
+
+    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
+    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
+
+    /* Get the connection and make sure it has been established pls */
+    struct tcp_state      * tcp_state = petnet_state->tcp_state;
+    struct tcp_connection * con       = get_and_lock_tcp_con_from_ipv4(tcp_state->con_map,
+                                                                       dst_ip, src_ip,
+                                                                       ntohs(tcp_hdr->dst_port),
+                                                                       ntohs(tcp_hdr->src_port));
+
+    switch(con->con_state) {
+        case LAST_ACK:
+            pet_printf("Got an ACK in a last ack connection\n");
+            /* in CLOSE_WAIT state we are waiting for the application to close us */
+            con->con_state = CLOSED;
+            break;
+        case ESTABLISHED:
+            pet_printf("Got an ACK in an established state\n");
+            con->seq_num = ntohl(tcp_hdr->ack_num);
+            con->ack_num = ntohl(tcp_hdr->seq_num);
+            break;
+        default:
+            log_error("Recieved a ACK in an non-implemented state.\n");
+            goto err;
+    }
+
+    put_and_unlock_tcp_con(con);
+    return 0;
+
+    err:
+        if (con) put_and_unlock_tcp_con(con);
+        return -1;
+}
+
+
+/* we want to send an ack and update the connection's state*/
+static int
+__handle_incoming_fin(struct packet * pkt)
+{
+    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
+    struct tcp_raw_hdr    * tcp_hdr    = NULL;
+    struct ipv4_addr * src_ip = NULL;
+    struct ipv4_addr * dst_ip = NULL;
+
+    tcp_hdr  = __get_tcp_hdr(pkt);
+
+    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
+    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
+
+    /* Get the connection and make sure it has been established pls */
+    struct tcp_state      * tcp_state = petnet_state->tcp_state;
+    struct tcp_connection * con       = get_and_lock_tcp_con_from_ipv4(tcp_state->con_map,
+                                                                       dst_ip, src_ip,
+                                                                       ntohs(tcp_hdr->dst_port),
+                                                                       ntohs(tcp_hdr->src_port));
+
+    switch(con->con_state) {
+        case ESTABLISHED:
+            pet_printf("Got a FIN in an established connection\n");
+            /* recv fin, send ack, transition to CLOSE_WAIT */
+            __tcp_send_ack(dst_ip, src_ip, 
+                           tcp_hdr->dst_port, tcp_hdr->src_port,
+                           htonl(ntohl(tcp_hdr->ack_num)), htonl(ntohl(tcp_hdr->seq_num) + 1));
+
+            /* in CLOSE_WAIT state we are waiting for the application to close us */
+            con->con_state = CLOSE_WAIT;
+
+            /* potentially, we should update the socket state to closed, so that the recv function 
+             * returns a 0, and we break out of the loop inside simple_tcp_client.c */
+            pet_socket_closed(con->sock);
+            break;
+        case FIN_WAIT1:
+            break;
+        case FIN_WAIT2:
+            break;
+        default:
+            log_error("Recieved a FIN in an undefined state.\n");
+            goto err;
+    }
+
+    put_and_unlock_tcp_con(con);
+    return 0;
+
+    err:
+        if (con) put_and_unlock_tcp_con(con);
+        return -1;
+}
 
 /* pass data to socket, send an ack */
+static int
 __handle_incoming_psh(struct packet * pkt)
 {
     struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
@@ -602,10 +784,22 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
         __tcp_send_synack(tcp_hdr, src_ip, dst_ip);
     }
     else if (tcp_hdr->flags.PSH) {
-        pet_printf("PSH Packet from Client:\n");
+        pet_printf("Incoming PSH Packet:\n");
         print_tcp_header(tcp_hdr);
 
         __handle_incoming_psh(pkt);
+    }
+    else if (tcp_hdr->flags.FIN) {
+        pet_printf("Incoming FIN packet:\n");
+        print_tcp_header(tcp_hdr);
+    
+        __handle_incoming_fin(pkt);
+    }
+    else if (tcp_hdr->flags.ACK) {
+        pet_printf("Incoming ACK packet:\n");
+        print_tcp_header(tcp_hdr);
+    
+        __handle_incoming_ack(pkt);
     }
 
     return 0;
