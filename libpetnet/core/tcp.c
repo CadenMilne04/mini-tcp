@@ -179,12 +179,37 @@ int tcp_listen(struct socket *	  sock,
 			   struct ipv4_addr * local_addr,
 			   uint16_t			  local_port)
 {
+    pet_printf("listening on port: %d\n", sock);
 	struct tcp_state * tcp_state = petnet_state->tcp_state;
 
-	(void)tcp_state;	// delete me
+    /* create a tcp connection with no remote for socket with state LISTENING */
+    struct tcp_connection * con = create_ipv4_tcp_con(tcp_state->con_map, 
+                                                      local_addr, local_addr, 
+                                                      local_port, local_port);
 
-	return -1;
+    if (con == NULL) {
+        log_error("Failed to create an ipv4 tcp con\n");
+        goto err;
+    }
+
+    int ret;
+    ret = add_sock_to_tcp_con(tcp_state->con_map, con, sock);
+    
+    if (ret == -1) {
+        log_error("Failed to add the new socket to the new tcp con\n");
+        goto err;
+    }
+
+    con->con_state = LISTEN;
+
+    put_and_unlock_tcp_con(con);
+    return 0;
+
+    err:
+        if (con) put_and_unlock_tcp_con(con);
+        return -1;
 }
+
 
 int __create_syn_pkt(struct packet* new_pkt, struct ipv4_addr * local_addr,
                                        uint16_t			  local_port,
@@ -462,9 +487,6 @@ int tcp_close(struct socket * sock)
 	return 0;
 }
 
-
-
-
 int __tcp_send_ack(struct ipv4_addr* src_ip, struct ipv4_addr* dst_ip,
                    uint16_t src_port, uint16_t dst_port, 
                    uint32_t seq_num, uint32_t ack_num)
@@ -560,8 +582,18 @@ int __handle_incoming_synack(struct packet* pkt)
 
 
 /* create a synack packet and send it */
-int __tcp_send_synack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, struct ipv4_addr* dst_ip)
+int __tcp_send_synack(struct packet *pkt)
 {
+    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
+    struct tcp_raw_hdr    * tcp_hdr    = NULL;
+    struct ipv4_addr * src_ip = NULL;
+    struct ipv4_addr * dst_ip = NULL;
+
+    tcp_hdr  = __get_tcp_hdr(pkt);
+
+    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
+    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
+
     pet_printf("Creating a SYNACK packet\n");
     struct packet       * new_pkt       = NULL;
     struct tcp_raw_hdr  * new_tcp_hdr   = NULL;
@@ -603,6 +635,64 @@ int __tcp_send_synack(struct tcp_raw_hdr *tcp_hdr, struct ipv4_addr* src_ip, str
 
 
 static int
+__handle_incoming_syn(struct packet * pkt)
+{
+    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
+    struct tcp_raw_hdr    * tcp_hdr    = NULL;
+    struct ipv4_addr * src_ip = NULL;
+    struct ipv4_addr * dst_ip = NULL;
+
+    tcp_hdr  = __get_tcp_hdr(pkt);
+
+    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
+    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
+
+    /* Get the connection and make sure it has been established pls */
+    struct tcp_state      * tcp_state = petnet_state->tcp_state;
+    struct tcp_connection * con       = get_and_lock_tcp_con_from_ipv4(tcp_state->con_map,
+                                                                       dst_ip, dst_ip,
+                                                                       ntohs(tcp_hdr->dst_port),
+                                                                       ntohs(tcp_hdr->dst_port));
+
+    switch(con->con_state) {
+        case LISTEN:
+            pet_printf("Recieved a SYN packet on a listening socket.\n");
+            /* Replace the tcp con in the con map with one that has the correct src and dst info */
+            struct socket* sock = con->sock;
+            put_and_unlock_tcp_con(con);
+            con = create_ipv4_tcp_con(tcp_state->con_map, dst_ip, src_ip, 
+                                      ntohs(tcp_hdr->dst_port), ntohs(tcp_hdr->src_port));
+            if (con == NULL) {
+                log_error("Failed to create an ipv4 tcp con\n");
+                goto err;
+            }
+
+            int ret;
+            ret = add_sock_to_tcp_con(tcp_state->con_map, con, sock);
+            
+            if (ret == -1) {
+                log_error("Failed to add the new socket to the new tcp con\n");
+                goto err;
+            }
+
+            con->con_state = SYN_RCVD;
+            __tcp_send_synack(pkt);
+            break;
+        default:
+            log_error("Recieved a SYN packet on an unimplemented state.\n");
+            return -1;
+    }
+
+    put_and_unlock_tcp_con(con);
+    return 0;
+
+    err:
+        if (con) put_and_unlock_tcp_con(con);
+        return -1;
+}
+
+
+static int
 __handle_incoming_ack(struct packet * pkt)
 {
     struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
@@ -632,6 +722,18 @@ __handle_incoming_ack(struct packet * pkt)
             pet_printf("Got an ACK in an established state\n");
             con->seq_num = ntohl(tcp_hdr->ack_num);
             con->ack_num = ntohl(tcp_hdr->seq_num);
+            break;
+        case SYN_RCVD:
+            pet_printf("Recieved an ack from the syn_rcvd state (after sending synack)\n");
+            con->con_state = ESTABLISHED;
+            con->seq_num = ntohl(tcp_hdr->ack_num);
+            con->ack_num = ntohl(tcp_hdr->seq_num);
+
+            /* accept the connection and save the socket into a new tcp connection (?)*/
+            struct socket* sock = pet_socket_accepted(con->sock,
+                                                      src_ip,
+                                                      ntohs(tcp_hdr->src_port));
+            con->accepted_socket = sock;
             break;
         default:
             log_error("Recieved a ACK in an non-implemented state.\n");
@@ -667,6 +769,11 @@ __handle_incoming_fin(struct packet * pkt)
                                                                        dst_ip, src_ip,
                                                                        ntohs(tcp_hdr->dst_port),
                                                                        ntohs(tcp_hdr->src_port));
+
+    if (!con) {
+        log_error("No connection established for incoming fin\n");
+        goto err;
+    }
 
     switch(con->con_state) {
         case ESTABLISHED:
@@ -733,20 +840,32 @@ __handle_incoming_psh(struct packet * pkt)
     pet_printf("Payload Len: %d\n", payload_len);
     pet_printf("Payload: %s\n", payload);
 
+    uint32_t  recv_capacity = pet_socket_recv_capacity(con->sock);
+    pet_printf("Socket recv_capacity: %d\n", recv_capacity);
+
+    if (recv_capacity < payload_len) {
+        log_error("Not enough space on the socket to write the payload\n");
+        goto err;
+    }
+
     int ret;
-    ret = pet_socket_received_data(con->sock, payload, (size_t)payload_len);
+    if (con->accepted_socket) {
+        ret = pet_socket_received_data(con->accepted_socket, payload, (size_t)payload_len);
+    }
+    else{
+        ret = pet_socket_received_data(con->sock, payload, (size_t)payload_len);
+    }
 
     if (ret != 0){
         pet_printf("Failed to pass the data from a PSH packet to the socket layer\n");
     }
 
-    /* __tcp_send_ack(dst_ip, src_ip, */
-    /*                tcp_hdr->dst_port, tcp_hdr->src_port, */
-    /*                htonl(ntohl(tcp_hdr->ack_num)), htonl(ntohl(tcp_hdr->seq_num) + payload_len)); */
-    /*  */
-    /*  */
     con->seq_num = ntohl(tcp_hdr->ack_num);
     con->ack_num = ntohl(tcp_hdr->seq_num) + payload_len;
+
+    __tcp_send_ack(dst_ip, src_ip, 
+                   tcp_hdr->dst_port, tcp_hdr->src_port,
+                   htonl(con->seq_num), htonl(con->ack_num));
 
     put_and_unlock_tcp_con(con);
     return 0;
@@ -761,15 +880,9 @@ static int
 __tcp_pkt_rx_ipv4(struct packet * pkt)
 {
     /* struct tcp_state      * tcp_state  = petnet_state->tcp_state; */
-    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
     struct tcp_raw_hdr    * tcp_hdr    = NULL;
-    struct ipv4_addr * src_ip = NULL;
-    struct ipv4_addr * dst_ip = NULL;
 
     tcp_hdr  = __get_tcp_hdr(pkt);
-
-    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
-    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
 
 
     if (tcp_hdr->flags.SYN && tcp_hdr->flags.ACK){
@@ -781,7 +894,7 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
         pet_printf("SYN Packet from Client:\n");
         print_tcp_header(tcp_hdr);
 
-        __tcp_send_synack(tcp_hdr, src_ip, dst_ip);
+        __handle_incoming_syn(pkt);
     }
     else if (tcp_hdr->flags.PSH) {
         pet_printf("Incoming PSH Packet:\n");

@@ -65,6 +65,7 @@ struct tcp_connection {
     uint32_t seq_num;
     uint32_t ack_num;
 
+    struct socket * accepted_socket;
 
 
     tcp_con_state_t con_state;
