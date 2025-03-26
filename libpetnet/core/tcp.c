@@ -834,21 +834,20 @@ static int
 __tcp_pkt_rx_ipv4(struct packet * pkt)
 {
     struct tcp_raw_hdr    * tcp_hdr    = NULL;
-
     tcp_hdr                     = __get_tcp_hdr(pkt);
+    
+    /* there isn't a tcp connection yet for incoming syn packets*/
+    if (tcp_hdr->flags.SYN && !tcp_hdr->flags.ACK) {
+        pet_printf("SYN Packet from Client:\n");
+        print_tcp_header(tcp_hdr);
+
+        __handle_incoming_syn(pkt);
+        return 0;
+    }
+
     struct tcp_connection * con = __get_tcp_con_from_ipv4(pkt);
 
-    if (con == NULL) {
-        /* this is okay if we are receiving a SYN */
-        if (tcp_hdr->flags.SYN && !tcp_hdr->flags.ACK) {
-            /* since there isn't a tcp connection yet */
-            pet_printf("SYN Packet from Client:\n");
-            print_tcp_header(tcp_hdr);
-
-            __handle_incoming_syn(pkt);
-            return 0;
-        }
-
+    if (!con) {
         log_error("Failed to get the TCP connection for the incoming packet.\n");
         return -1;
     }
@@ -866,6 +865,7 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
     if (tcp_hdr->flags.SYN && tcp_hdr->flags.ACK){
         pet_printf("Incoming SYNACK Packet:\n");
         print_tcp_header(tcp_hdr);
+
         __handle_incoming_synack(con);
     }
     else if (tcp_hdr->flags.PSH) {
@@ -887,9 +887,6 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
         __handle_incoming_ack(con);
     }
 
-    /* for now, we have this if, however we will ultimately want to stop putting the con 
-     * anywhere else but here */
-    /* if (con) put_and_unlock_tcp_con(con); */
     return 0;
 }
 
