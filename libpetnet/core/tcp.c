@@ -558,7 +558,6 @@ int __handle_incoming_synack(struct packet* pkt)
 
     /* recieve the synack packet and send an ack */
 
-    /* TODO: use correct ack and seq nums. */
     /* fields reversed since we are using data from the incoming packet */
     __tcp_send_ack(dst_ip, src_ip,
                    tcp_hdr->dst_port, tcp_hdr->src_port,
@@ -733,6 +732,20 @@ __handle_incoming_ack(struct packet * pkt)
             struct socket* sock = pet_socket_accepted(con->sock,
                                                       src_ip,
                                                       ntohs(tcp_hdr->src_port));
+            /* maybe create one to map local ip and listening to dst ip and port and store 
+             * the accepted port as a variable innit */
+            
+            /* but wait, the client will tcp send from the server using the newly created port */
+
+            /* tcp con = accepted port <-> client port*/
+            /* then a data packet comes to send data from: client port <-> server port */
+
+            /* tcp con = server port <-> client port*/
+            /* then a data packet comes to send data from: client port <-> server port */
+            /* we use the variable to deliver the mesesage */
+
+            /* TODO: Refactor to handle packets once, then only pass around tcp con objects */ 
+
             con->accepted_socket = sock;
             break;
         default:
