@@ -179,7 +179,6 @@ int tcp_listen(struct socket *	  sock,
 			   struct ipv4_addr * local_addr,
 			   uint16_t			  local_port)
 {
-    pet_printf("listening on port: %d\n", sock);
 	struct tcp_state * tcp_state = petnet_state->tcp_state;
 
     /* create a tcp connection with no remote for socket with state LISTENING */
@@ -597,7 +596,6 @@ int __tcp_send_synack(struct tcp_connection *con)
                                                con->ipv4_tuple.remote_ip,
                                                new_pkt);
 
-    pet_printf("SYNACK packet from Server:\n");
     print_tcp_header(new_tcp_hdr);
 
     /* sends the packet */
@@ -627,6 +625,11 @@ __handle_incoming_syn(struct packet * pkt)
                                                                        ntohs(tcp_hdr->dst_port),
                                                                        ntohs(tcp_hdr->dst_port));
 
+    if (!con) {
+        log_error("Failed to get the TCP connection for the incoming packet.\n");
+        return -1;
+    }
+
     switch(con->con_state) {
         case LISTEN:
             pet_printf("Recieved a SYN packet on a listening socket.\n");
@@ -635,6 +638,7 @@ __handle_incoming_syn(struct packet * pkt)
             put_and_unlock_tcp_con(con);
             con = create_ipv4_tcp_con(tcp_state->con_map, dst_ip, src_ip, 
                                       ntohs(tcp_hdr->dst_port), ntohs(tcp_hdr->src_port));
+
             if (con == NULL) {
                 log_error("Failed to create an ipv4 tcp con\n");
                 goto err;
@@ -649,6 +653,8 @@ __handle_incoming_syn(struct packet * pkt)
             }
 
             con->con_state = SYN_RCVD;
+            con->seq_num = 1024;
+            con->ack_num = ntohl(tcp_hdr->seq_num) + 1;
             __tcp_send_synack(con);
             break;
         default:
@@ -668,6 +674,7 @@ __handle_incoming_syn(struct packet * pkt)
 static int
 __handle_incoming_ack(struct tcp_connection * con)
 {
+    struct tcp_state      * tcp_state = petnet_state->tcp_state;
     switch(con->con_state) {
         case LAST_ACK:
             pet_printf("Got an ACK in a last ack connection\n");
@@ -685,21 +692,16 @@ __handle_incoming_ack(struct tcp_connection * con)
             struct socket* sock = pet_socket_accepted(con->sock,
                                                       con->ipv4_tuple.remote_ip,
                                                       con->ipv4_tuple.remote_port);
-            /* maybe create one to map local ip and listening to dst ip and port and store 
-             * the accepted port as a variable innit */
-            
-            /* but wait, the client will tcp send from the server using the newly created port */
-
-            /* tcp con = accepted port <-> client port*/
-            /* then a data packet comes to send data from: client port <-> server port */
-
-            /* tcp con = server port <-> client port*/
-            /* then a data packet comes to send data from: client port <-> server port */
-            /* we use the variable to deliver the mesesage */
-
-            /* TODO: Refactor to handle packets once, then only pass around tcp con objects */ 
 
             con->accepted_socket = sock;
+            int ret;
+            ret = add_sock_to_tcp_con(tcp_state->con_map, con, sock);
+            
+            if (ret == -1) {
+                log_error("Failed to add the new socket to the new tcp con\n");
+                goto err;
+            }
+
             break;
         default:
             log_error("Recieved a ACK in an non-implemented state.\n");
@@ -768,7 +770,6 @@ __handle_incoming_psh(struct tcp_connection * con, struct packet * pkt)
     pet_printf("Payload: %s\n", payload);
 
     uint32_t  recv_capacity = pet_socket_recv_capacity(con->sock);
-    pet_printf("Socket recv_capacity: %d\n", recv_capacity);
 
     if (recv_capacity < payload_len) {
         log_error("Not enough space on the socket to write the payload\n");
@@ -790,6 +791,7 @@ __handle_incoming_psh(struct tcp_connection * con, struct packet * pkt)
     __tcp_send_ack(con->ipv4_tuple.local_ip, con->ipv4_tuple.remote_ip,
                    htons(con->ipv4_tuple.local_port), htons(con->ipv4_tuple.remote_port),
                    htonl(con->seq_num), htonl(con->ack_num));
+    pet_printf("After the ack before returning from the psh\n");
 
     put_and_unlock_tcp_con(con);
     return 0;
@@ -865,6 +867,7 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
         print_tcp_header(tcp_hdr);
 
         __handle_incoming_psh(con, pkt);
+        pet_printf("After the psh\n");
     }
     else if (tcp_hdr->flags.FIN) {
         pet_printf("Incoming FIN packet:\n");
