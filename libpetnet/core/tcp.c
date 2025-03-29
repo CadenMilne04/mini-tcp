@@ -563,18 +563,8 @@ int __handle_incoming_synack(struct tcp_connection * con)
 
 
 /* create a synack packet and send it */
-int __tcp_send_synack(struct packet *pkt)
+int __tcp_send_synack(struct tcp_connection *con)
 {
-    struct ipv4_raw_hdr   * ipv4_hdr   = (struct ipv4_raw_hdr *)pkt->layer_3_hdr;
-    struct tcp_raw_hdr    * tcp_hdr    = NULL;
-    struct ipv4_addr * src_ip = NULL;
-    struct ipv4_addr * dst_ip = NULL;
-
-    tcp_hdr  = __get_tcp_hdr(pkt);
-
-    src_ip   = ipv4_addr_from_octets(ipv4_hdr->src_ip);
-    dst_ip   = ipv4_addr_from_octets(ipv4_hdr->dst_ip);
-
     pet_printf("Creating a SYNACK packet\n");
     struct packet       * new_pkt       = NULL;
     struct tcp_raw_hdr  * new_tcp_hdr   = NULL;
@@ -584,13 +574,13 @@ int __tcp_send_synack(struct packet *pkt)
     new_pkt     = create_empty_packet();
     new_tcp_hdr = __make_tcp_hdr(new_pkt, 0);
 
-    new_tcp_hdr->src_port  = tcp_hdr->dst_port;
-    new_tcp_hdr->dst_port  = tcp_hdr->src_port;
+    new_tcp_hdr->src_port  = htons(con->ipv4_tuple.local_port);
+    new_tcp_hdr->dst_port  = htons(con->ipv4_tuple.remote_port);
 
     /* TODO: Make the seq num random */
-    new_tcp_hdr->seq_num   = htons(1000); // ISN(s) i think 0 is fine
-    new_tcp_hdr->ack_num   = htonl(ntohl(tcp_hdr->seq_num) + 1); // ISN(c) + 1
-    
+    new_tcp_hdr->seq_num   = htons(1000); 
+    new_tcp_hdr->ack_num   = htonl(con->ack_num);
+
     new_tcp_hdr->flags.SYN = 1;
     new_tcp_hdr->flags.ACK = 1;
     new_tcp_hdr->rsvd       = htons(0);
@@ -603,13 +593,15 @@ int __tcp_send_synack(struct packet *pkt)
     memcpy(new_pkt->payload, buf, new_pkt->payload_len);
 
     new_tcp_hdr->checksum  = 0;
-    new_tcp_hdr->checksum = __calculate_chksum(dst_ip, src_ip, new_pkt);
+    new_tcp_hdr->checksum = __calculate_chksum(con->ipv4_tuple.local_ip,
+                                               con->ipv4_tuple.remote_ip,
+                                               new_pkt);
 
     pet_printf("SYNACK packet from Server:\n");
     print_tcp_header(new_tcp_hdr);
 
     /* sends the packet */
-    ipv4_pkt_tx(new_pkt, src_ip);
+    ipv4_pkt_tx(new_pkt, con->ipv4_tuple.remote_ip);
 
     return 0;
 }
@@ -657,7 +649,7 @@ __handle_incoming_syn(struct packet * pkt)
             }
 
             con->con_state = SYN_RCVD;
-            __tcp_send_synack(pkt);
+            __tcp_send_synack(con);
             break;
         default:
             log_error("Recieved a SYN packet on an unimplemented state.\n");
