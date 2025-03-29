@@ -362,6 +362,7 @@ int __send_data_pkt(struct tcp_connection *con)
 
     /* sends the packet */
     ipv4_pkt_tx(new_pkt, con->ipv4_tuple.remote_ip);
+    con->seq_num = con->seq_num + capacity;
 
     return 0;
 
@@ -428,9 +429,6 @@ int __tcp_send_fin(struct tcp_connection *con)
     /* sends the packet */
     ipv4_pkt_tx(new_pkt, con->ipv4_tuple.remote_ip);
 
-    /* con->seq_num = ntohl(tcp_hdr->ack_num); */
-    /* con->ack_num = ntohl(tcp_hdr->seq_num); */
-
     return 0;
 }
 
@@ -447,6 +445,9 @@ int tcp_close(struct socket * sock)
         case ESTABLISHED:
         case SYN_RCVD:
             pet_printf("App asked to close an established or syn_rcvd con\n");
+            /* send fin, transition to FIN_WAIT1 */
+            con->con_state = FIN_WAIT1;
+            __tcp_send_fin(con);
             break;
         case CLOSE_WAIT:
             pet_printf("App asked to close a close_wait con\n");
@@ -693,7 +694,6 @@ __handle_incoming_ack(struct tcp_connection * con)
                                                       con->ipv4_tuple.remote_ip,
                                                       con->ipv4_tuple.remote_port);
 
-            con->accepted_socket = sock;
             int ret;
             ret = add_sock_to_tcp_con(tcp_state->con_map, con, sock);
             
@@ -703,8 +703,26 @@ __handle_incoming_ack(struct tcp_connection * con)
             }
 
             break;
+        case FIN_WAIT1:
+        case FIN_WAIT2:
+            /* recv ack, transition to finwait2, now waiting for a FIN */
+            con->con_state = FIN_WAIT2;
+            pet_socket_closed(con->sock);
+            break;
+        case CLOSING:
+            con->con_state = TIME_WAIT;
+
+            /* TODO: Wait 2 MS */
+
+            pet_socket_closed(con->sock);
+
+            /* con state is closed now, remove it */
+            pet_printf("Removing con from con map\n");
+            remove_tcp_con(tcp_state->con_map, con);
+            break;
         default:
             log_error("Recieved a ACK in an non-implemented state.\n");
+            log_error("STATE: %d\n", con->con_state);
             goto err;
     }
 
@@ -717,10 +735,45 @@ __handle_incoming_ack(struct tcp_connection * con)
 }
 
 
+static int
+__handle_incoming_finack(struct tcp_connection * con)
+{
+    struct tcp_state      * tcp_state = petnet_state->tcp_state;
+    switch(con->con_state) {
+        case FIN_WAIT1:
+        case FIN_WAIT2:
+            /* send ack, transition to CLOSING, wait 2MS then close */
+            __tcp_send_ack(con->ipv4_tuple.local_ip, con->ipv4_tuple.remote_ip,
+                           htons(con->ipv4_tuple.local_port), htons(con->ipv4_tuple.remote_port),
+                           htonl(con->seq_num), htonl(con->ack_num));
+
+            con->con_state = TIME_WAIT;
+
+            /* TODO: Wait 2 MS */
+
+            pet_socket_closed(con->sock);
+            /* con state is closed now, remove it */
+            pet_printf("Removing con from con map\n");
+            remove_tcp_con(tcp_state->con_map, con);
+            break;
+        default:
+            log_error("Recieved a FINACK in an unimplemented state.\n");
+            goto err;
+    }
+
+    put_and_unlock_tcp_con(con);
+    return 0;
+
+    err:
+        if (con) put_and_unlock_tcp_con(con);
+        return -1;
+}
+
 /* we want to send an ack and update the connection's state*/
 static int
 __handle_incoming_fin(struct tcp_connection * con)
 {
+    struct tcp_state      * tcp_state = petnet_state->tcp_state;
     switch(con->con_state) {
         case ESTABLISHED:
             pet_printf("Got a FIN in an established connection\n");
@@ -737,8 +790,27 @@ __handle_incoming_fin(struct tcp_connection * con)
             pet_socket_closed(con->sock);
             break;
         case FIN_WAIT1:
+            /* send ack, transition to CLOSING, wait 2MS then close */
+            __tcp_send_ack(con->ipv4_tuple.local_ip, con->ipv4_tuple.remote_ip,
+                           htons(con->ipv4_tuple.local_port), htons(con->ipv4_tuple.remote_port),
+                           htonl(con->seq_num), htonl(con->ack_num));
+
+            con->con_state = CLOSING;
             break;
         case FIN_WAIT2:
+            /* send ack, transition to Time_wait, wait 2MS then close */
+            __tcp_send_ack(con->ipv4_tuple.local_ip, con->ipv4_tuple.remote_ip,
+                           htons(con->ipv4_tuple.local_port), htons(con->ipv4_tuple.remote_port),
+                           htonl(con->seq_num), htonl(con->ack_num));
+
+            con->con_state = TIME_WAIT;
+
+            /* TODO: wait 2ms */
+
+            pet_socket_closed(con->sock);
+            /* con state is closed now, remove it */
+            pet_printf("Removing con from con map\n");
+            remove_tcp_con(tcp_state->con_map, con);
             break;
         default:
             log_error("Recieved a FIN in an undefined state.\n");
@@ -777,12 +849,7 @@ __handle_incoming_psh(struct tcp_connection * con, struct packet * pkt)
     }
 
     int ret;
-    if (con->accepted_socket) {
-        ret = pet_socket_received_data(con->accepted_socket, payload, (size_t)payload_len);
-    }
-    else{
-        ret = pet_socket_received_data(con->sock, payload, (size_t)payload_len);
-    }
+    ret = pet_socket_received_data(con->sock, payload, (size_t)payload_len);
 
     if (ret != 0){
         pet_printf("Failed to pass the data from a PSH packet to the socket layer\n");
@@ -868,6 +935,12 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
 
         __handle_incoming_psh(con, pkt);
         pet_printf("After the psh\n");
+    }
+    else if (tcp_hdr->flags.FIN && tcp_hdr->flags.ACK) {
+        pet_printf("Incoming FINACK packet:\n");
+        print_tcp_header(tcp_hdr);
+    
+        __handle_incoming_finack(con);
     }
     else if (tcp_hdr->flags.FIN) {
         pet_printf("Incoming FIN packet:\n");

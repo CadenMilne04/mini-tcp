@@ -26,7 +26,7 @@ build = \
 
 
 
-all: libpetnet apps
+all: clean libpetnet apps
 
 
 apps:
