@@ -921,7 +921,6 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
     if ((tcp_hdr->flags.SYN && tcp_hdr->flags.ACK) || tcp_hdr->flags.FIN){
         con->ack_num = ntohl(tcp_hdr->seq_num) + 1;
     }
-
     /* types of packets based on flags that should have tcp connections */
     if (tcp_hdr->flags.SYN && tcp_hdr->flags.ACK){
         pet_printf("Incoming SYNACK Packet:\n");
@@ -932,7 +931,6 @@ __tcp_pkt_rx_ipv4(struct packet * pkt)
     else if (tcp_hdr->flags.PSH) {
         pet_printf("Incoming PSH Packet:\n");
         print_tcp_header(tcp_hdr);
-
         __handle_incoming_psh(con, pkt);
         pet_printf("After the psh\n");
     }
